@@ -1,34 +1,56 @@
 # Signals Challenge (Node.js + Fastify)
 
-Build a minimal production-leaning service that can **handle load**, **rate limit**, and **avoid duplicates** via idempotency.
+A production-leaning service for signal ingestion — handles rate limiting, idempotency, and DB failures gracefully.
 
-## Endpoints (to keep)
-- `POST /v1/signals`
-  - body: `{ "userId": "string", "type": "string", "payload": "string" }`
-  - headers: `X-API-Key`, `Idempotency-Key` (optional)
-  - behaviors:
-    - **Rate limit** per `userId`: `RATE_LIMIT_PER_MIN` per minute (default 5).
-    - **Idempotency**: same `Idempotency-Key` should not create duplicates.
-- `GET /v1/signals?userId=...&limit=...`
-- `GET /healthz`
+## Setup
 
-## Your Tasks
-1. **Implement a robust rate limiter** in `src/rateLimit.js`.
-2. **Make idempotency safe across scale** in `src/signals.js`.
-3. **Handle DB failure** gracefully with retry/backoff.
-4. **Think for 10k RPS.** Add a `SCALE.md`.
-5. **Finish the tests** in `tests/*.test.js`.
+```bash
+npm install
+cp .env.example .env
+# edit .env if you want to change API_KEY, PORT, etc.
+```
 
-## Deliverables
-- Working service, passing tests, updated README, SCALE.md.
-- Optional deploy link.
----
+## Running
 
-## Extra Production Constraints (must pass)
+```bash
+npm run dev       # start the server
+npm test          # run tests
+npm run bench     # quick load test (server needs to be running)
+```
 
-- **Atomic Idempotency:** Survive concurrent requests and restarts. Avoid check-then-insert races; use a DB-level unique constraint or atomic upsert pattern. Return the same resource for identical `Idempotency-Key`.
-- **Concurrency-Safe Rate Limit:** Must behave correctly under burst and parallel calls. Naive in-memory counters that race will fail hidden checks. Explain how this becomes multi-instance safe.
-- **Transient DB Failures:** Implement retry/backoff (with jitter) or circuit breaker when DB errors occur (we simulate via `DB_FAIL_RATE`). No duplicates on retry.
-- **Scale Plan (10k RPS):** Fill `SCALE.md` with a clear, concise approach (indexes, pooling, caching, queues, horizontal scale, idempotency store).
+## Environment Variables
 
-> We will run additional **hidden concurrency/multi-instance tests** during evaluation.
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `API_KEY` | `change-me` | API key for auth (`X-API-Key` header) |
+| `PORT` | `8080` | Server port |
+| `DATABASE_URL` | `./data/signals.db` | SQLite DB path |
+| `RATE_LIMIT_PER_MIN` | `5` | Max POST requests per user per minute |
+| `DB_FAIL_RATE` | `0` | Simulate DB failures (0.0–1.0) |
+
+## Endpoints
+
+### `POST /v1/signals`
+Body: `{ "userId": "string", "type": "string", "payload": "string" }`
+
+Headers: `X-API-Key` (required), `Idempotency-Key` (optional)
+
+Returns `201` on create, `200` if idempotency key was already used, `429` if rate limited, `503` if DB is down.
+
+### `GET /v1/signals?userId=...&limit=...`
+Returns recent signals for a user. `limit` defaults to 20, max 100.
+
+### `GET /healthz`
+Health check, no auth needed.
+
+## What I changed and why
+
+**Rate limiter** — rewrote it to use a sliding window instead of a fixed window. The original had a bug where you could burst 2x the limit at the window boundary. Now it tracks individual timestamps per user and prunes old ones on each request.
+
+**Idempotency** — the original did a read-then-insert which has a race condition (two requests can both read "not found" and then both try to insert). Switched to `INSERT OR IGNORE` which lets the DB handle the uniqueness atomically. If `changes === 0`, the row already existed so we just return it.
+
+**DB retries** — added a `withRetry` wrapper that catches transient errors (SQLITE_BUSY, etc.) and retries with backoff + jitter. Since the insert uses `OR IGNORE`, retrying is safe and won't create duplicates.
+
+**Tests** — added tests for concurrent idempotency, burst rate limiting, DB failure handling.
+
+See [SCALE.md](./SCALE.md) for how this would work at 10k RPS.
